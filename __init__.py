@@ -1,513 +1,537 @@
+from __future__ import annotations
+
+import asyncio
+import math
 import os
-import sys
-import torch
-import numpy as np
-import subprocess
-import json
+import queue
 import struct
-import re
-import random
+import subprocess
+import sys
+import tempfile
+import threading
 import time
-import shutil
-import folder_paths
+from pathlib import Path
+
+import numpy as np
+import torch
 from PIL import Image, ImageOps
 
-VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mov', '.mkv', '.wmv', '.flv', '.webm', '.m4v', '.mpg', '.mpeg', '.3gp'}
-IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif', '.gif', '.ico', '.jfif', '.ppm', '.pgm'}
-AUDIO_EXTENSIONS = {'.mp3', '.wav', '.flac', '.ogg', '.aac', '.m4a', '.wma', '.opus', '.aiff', '.wv', '.ape', '.au', '.ra', '.mid', '.mp2', '.ac3', '.dts', '.amr'}
+import folder_paths
+
+from .media_core import (
+    AUDIO_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    MediaLoaderError,
+    PreviewCache,
+    browser_can_play_video,
+    calculate_output_dimensions,
+    counter_index,
+    direct_media_files,
+    effective_fps,
+    ensure_audio_memory_safe,
+    ensure_memory_safe,
+    estimate_output_frames,
+    find_binary,
+    format_bytes,
+    probe_media,
+    recursive_media_files,
+    resolve_direct_child,
+    resolve_directory_under_root,
+    resolve_under_root,
+    run_command,
+    subprocess_options,
+)
 
 
-# ==================== ffmpeg 路径 ====================
-def get_ffmpeg_path():
-    try:
-        cd = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        for p in [os.path.join(cd, "ffmpeg.exe"), os.path.join(cd, "bin", "ffmpeg.exe"),
-                  os.path.join(cd, "ffmpeg", "ffmpeg.exe")]:
-            if os.path.isfile(p): return p
-        f = shutil.which("ffmpeg")
-        if f: return f
-    except: pass
-    return "ffmpeg"
+FFMPEG = find_binary("ffmpeg", __file__)
+FFPROBE = find_binary("ffprobe", __file__)
+PREVIEW_SUBFOLDER = "csyx_media_preview"
+PREVIEW_ROOT = os.path.join(folder_paths.get_temp_directory(), PREVIEW_SUBFOLDER)
+PREVIEW_CACHE = PreviewCache(PREVIEW_ROOT, FFMPEG)
+PIL_IMAGE_EXTENSIONS = IMAGE_EXTENSIONS.intersection({item.lower() for item in Image.registered_extensions()})
 
-
-def get_ffprobe_path():
-    try:
-        cd = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        for p in [os.path.join(cd, "ffprobe.exe"), os.path.join(cd, "bin", "ffprobe.exe"),
-                  os.path.join(cd, "ffmpeg", "ffprobe.exe")]:
-            if os.path.isfile(p): return p
-        f = shutil.which("ffprobe")
-        if f: return f
-    except: pass
-    return "ffprobe"
-
-
-FFMPEG = get_ffmpeg_path()
-FFPROBE = get_ffprobe_path()
 print(f"[B站-此生已陷] ffmpeg: {FFMPEG}")
 print(f"[B站-此生已陷] ffprobe: {FFPROBE}")
 
 
-# ==================== 进度条支持 ====================
-_pbar_server = None
-try:
-    import server as _sv
-    _pbar_server = _sv.PromptServer.instance
-except:
-    pass
-
-
-def _send_progress(node_id, value, max_val):
-    if _pbar_server and node_id:
-        try:
-            _pbar_server.send_sync("progress", {
-                "node": str(node_id), "value": value, "max": max_val,
-            })
-        except: pass
-
-
-# ==================== ffmpeg 工具 ====================
-def _run_popen(cmd):
-    kw = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}  # stderr 必须 DEVNULL，否则管道满死锁
-    if sys.platform == "win32":
-        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-        si = subprocess.STARTUPINFO(); si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        kw["startupinfo"] = si
-    return subprocess.Popen(cmd, **kw)
-
-
-def run_cmd(cmd, timeout=60):
+def _send_progress(node_id, value, maximum):
+    if node_id is None:
+        return
     try:
-        kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": timeout}
-        if sys.platform == "win32":
-            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-            si = subprocess.STARTUPINFO(); si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            kw["startupinfo"] = si
-        p = subprocess.run(cmd, **kw)
-        return p.stdout, p.stderr, p.returncode
-    except subprocess.TimeoutExpired: return b"", b"", -1
-    except Exception as e:
-        print(f"[B站-此生已陷] 命令失败: {e}"); return b"", b"", -1
+        import server
+        server.PromptServer.instance.send_sync(
+            "progress",
+            {"node": str(node_id), "value": int(value), "max": max(1, int(maximum))},
+        )
+    except Exception:
+        pass
 
 
-# ==================== 视频信息 ====================
-def get_video_info(vp):
-    stdout, _, rc = run_cmd([FFPROBE, "-v", "quiet", "-print_format", "json",
-                              "-show_format", "-show_streams", vp], 30)
-    if rc != 0 or not stdout: return _fallback_info(vp)
-    try: info = json.loads(stdout.decode("utf-8", errors="replace"))
-    except: return _fallback_info(vp)
-    vs = as_ = None
-    for s in info.get("streams", []):
-        ct = s.get("codec_type", "")
-        if ct == "video" and not vs: vs = s
-        elif ct == "audio" and not as_: as_ = s
-    fps = 24.0
-    if vs:
-        for rs in [vs.get("r_frame_rate", ""), vs.get("avg_frame_rate", "")]:
-            if rs and "/" in rs:
-                try:
-                    n, d = [float(x) for x in rs.split("/")]
-                    if d > 0 and 1 < n/d < 120: fps = n/d; break
-                except: continue
-            elif rs:
-                try:
-                    v = float(rs)
-                    if 1 < v < 120: fps = v; break
-                except: continue
-    w = int(vs.get("width", 0)) if vs else 0
-    h = int(vs.get("height", 0)) if vs else 0
-    total = 0
-    if vs:
-        try: total = int(vs.get("nb_frames", 0))
-        except: pass
-    dur = 0
-    try: dur = float(info.get("format", {}).get("duration", 0))
-    except: pass
-    if dur <= 0 and vs:
-        try: dur = float(vs.get("duration", 0))
-        except: pass
-    if total == 0 and dur > 0: total = int(dur * fps)
-    ha = as_ is not None; asr, ach = 44100, 2
-    if as_:
-        try: asr = int(as_.get("sample_rate", 44100))
-        except: pass
-        try: ach = int(as_.get("channels", 2))
-        except: pass
-    vcodec = vs.get("codec_name", "").lower() if vs else ""
-    fmt_name = info.get("format", {}).get("format_name", "").lower()
-    return {"width": w, "height": h, "fps": fps, "total_frames": total,
-            "has_audio": ha, "audio_sample_rate": asr, "audio_channels": ach,
-            "duration": dur, "vcodec": vcodec, "format_name": fmt_name}
+def _check_interrupted():
+    try:
+        import comfy.model_management as model_management
+        model_management.throw_exception_if_processing_interrupted()
+    except ImportError:
+        return
 
 
-def _fallback_info(vp):
-    _, stderr, _ = run_cmd([FFMPEG, "-i", vp, "-f", "null", "-"], 30)
-    txt = ""
-    try: txt = stderr.decode("utf-8", errors="replace")
-    except:
-        try: txt = stderr.decode("gbk", errors="replace")
-        except: pass
-    w, h, fps, ha, asr, ach, dur = 0, 0, 24.0, False, 44100, 2, 0
-    m = re.search(r'Stream.*Video:.*?(\d{2,5})x(\d{2,5})', txt)
-    if m: w, h = int(m.group(1)), int(m.group(2))
-    m = re.search(r'(\d+(?:\.\d+)?)\s*fps', txt)
-    if m: fps = float(m.group(1))
-    if re.search(r'Stream.*Audio:', txt):
-        ha = True
-        m = re.search(r'Audio:.*?(\d{4,6})\s*Hz', txt)
-        if m: asr = int(m.group(1))
-    m = re.search(r'Duration:\s*(\d+):(\d+):(\d+)\.(\d+)', txt)
-    if m:
-        hh, mm, ss, ms = m.groups()
-        dur = int(hh)*3600+int(mm)*60+int(ss)+int(ms)/100.0
-    total = int(dur*fps) if dur > 0 else 0
-    return {"width": w, "height": h, "fps": fps, "total_frames": total,
-            "has_audio": ha, "audio_sample_rate": asr, "audio_channels": ach,
-            "duration": dur, "vcodec": "", "format_name": ""}
+def _input_descriptor(relative_name: str) -> dict:
+    normalized = relative_name.replace("\\", "/")
+    return {
+        "filename": normalized.rsplit("/", 1)[-1],
+        "subfolder": normalized.rsplit("/", 1)[0] if "/" in normalized else "",
+        "type": "input",
+    }
 
 
-# ==================== 流式帧读取 (interval 推入 ffmpeg select 滤镜) ====================
-def extract_frames_streaming(vp, sw, sh, start_frame=0, max_frames=0,
-                              fps=24.0, target_fps=0, tw=0, th=0, interval=1,
-                              expected_total=0, node_id=None):
-    cmd = [FFMPEG]
-    if start_frame > 0: cmd.extend(["-ss", f"{start_frame/fps:.4f}"])
-    cmd.extend(["-i", vp, "-v", "quiet"])
-    vf = []
-    if target_fps > 0: vf.append(f"fps={target_fps}")
-    if tw > 0 and th > 0: vf.append(f"scale={tw}:{th}")
-    elif tw > 0: vf.append(f"scale={tw}:-2")
-    elif th > 0: vf.append(f"scale=-2:{th}")
+def _temp_descriptor(filename: str) -> dict:
+    return {"filename": filename, "subfolder": PREVIEW_SUBFOLDER, "type": "temp"}
+
+
+def _video_preview(path: str, relative_name: str | None, info: dict, force_proxy: bool = False) -> dict:
+    direct_extension = Path(path).suffix.lower() in {".mp4", ".m4v", ".webm"}
+    if relative_name is not None and not force_proxy and direct_extension and browser_can_play_video(info):
+        descriptor = _input_descriptor(relative_name)
+        descriptor["preview_mode"] = "original"
+    else:
+        descriptor = _temp_descriptor(PREVIEW_CACHE.video_proxy(path, info))
+        descriptor["preview_mode"] = "lightweight"
+    descriptor.update({
+        "width": info.get("width", 0),
+        "height": info.get("height", 0),
+        "fps": info.get("fps", 0),
+        "frames": info.get("total_frames", 0),
+        "duration": info.get("duration", 0),
+    })
+    return descriptor
+
+
+_BROWSER_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".jfif"}
+_BROWSER_AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".flac"}
+
+
+def _image_preview(path: str, relative_name: str | None, force_proxy: bool = False) -> dict:
+    if relative_name is not None and not force_proxy and Path(path).suffix.lower() in _BROWSER_IMAGE_EXTENSIONS:
+        descriptor = _input_descriptor(relative_name)
+        descriptor["preview_mode"] = "original"
+        return descriptor
+    descriptor = _temp_descriptor(PREVIEW_CACHE.image_proxy(path))
+    descriptor["preview_mode"] = "lightweight"
+    return descriptor
+
+
+def _image_preview_with_size(path: str, relative_name: str | None, force_proxy: bool = False) -> dict:
+    descriptor = _image_preview(path, relative_name, force_proxy)
+    with Image.open(path) as source:
+        source.seek(0)
+        ensure_memory_safe(int(source.width), int(source.height), 1, 1)
+        oriented = ImageOps.exif_transpose(source)
+        descriptor.update({"width": int(oriented.width), "height": int(oriented.height)})
+    return descriptor
+
+
+def _audio_preview(path: str, relative_name: str | None, force_proxy: bool = False) -> dict:
+    if relative_name is not None and not force_proxy and Path(path).suffix.lower() in _BROWSER_AUDIO_EXTENSIONS:
+        descriptor = _input_descriptor(relative_name)
+        descriptor["preview_mode"] = "original"
+        return descriptor
+    descriptor = _temp_descriptor(PREVIEW_CACHE.audio_proxy(path))
+    descriptor["preview_mode"] = "lightweight"
+    return descriptor
+
+
+def _input_files(extensions: set[str]) -> list[str]:
+    return recursive_media_files(folder_paths.get_input_directory(), extensions)
+
+
+def _select_media(
+    batch_mode: bool,
+    selected_file: str,
+    folder: str,
+    requested_index: int,
+    index_mode: str,
+    extensions: set[str],
+    counters: dict,
+    unique_id,
+    suffix: str,
+    empty_label: str,
+) -> tuple[str, str, int, str | None]:
+    if batch_mode:
+        cleaned_folder = folder.strip().strip('"').strip("'")
+        if not cleaned_folder:
+            raise MediaLoaderError("批量模式下请输入 input 目录内的相对文件夹")
+        input_root = folder_paths.get_input_directory()
+        safe_folder = resolve_directory_under_root(input_root, cleaned_folder)
+        files = direct_media_files(safe_folder, extensions)
+        if not files:
+            raise MediaLoaderError("所选 input 子文件夹中没有支持的媒体文件")
+        index = counter_index(counters, unique_id, suffix, requested_index, index_mode, files, safe_folder)
+        name = files[index]
+        path = resolve_direct_child(safe_folder, name)
+        relative = os.path.relpath(path, os.path.realpath(input_root)).replace(os.sep, "/")
+        return path, name, index, relative
+    if not selected_file or selected_file == empty_label:
+        raise MediaLoaderError("请选择或上传媒体文件")
+    path = resolve_under_root(folder_paths.get_input_directory(), selected_file)
+    if Path(path).suffix.lower() not in extensions:
+        raise MediaLoaderError(f"文件扩展名不受支持: {selected_file}")
+    return path, selected_file, 0, selected_file.replace("\\", "/")
+
+
+def _read_stderr(handle) -> str:
+    try:
+        handle.flush()
+        handle.seek(0, os.SEEK_END)
+        length = handle.tell()
+        handle.seek(max(0, length - 8192))
+        return handle.read().decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _extract_video_frames(
+    path: str,
+    info: dict,
+    start_frame: int,
+    frame_cap: int,
+    forced_fps: float,
+    target_width: int,
+    target_height: int,
+    interval: int,
+    expected_frames: int,
+    budget_bytes: int,
+    node_id,
+) -> tuple[torch.Tensor, int, int]:
+    source_width = int(info["width"])
+    source_height = int(info["height"])
+    source_fps = float(info["fps"])
+    output_width, output_height = calculate_output_dimensions(
+        source_width, source_height, target_width, target_height
+    )
+    output_rate = effective_fps(source_fps, forced_fps, interval)
+    command = [FFMPEG, "-hide_banner", "-loglevel", "error"]
+    if start_frame > 0:
+        command += ["-ss", f"{start_frame / source_fps:.9f}"]
+    command += ["-i", path, "-an"]
+    filters = []
+    if forced_fps > 0:
+        filters.append(f"fps={forced_fps:.9f}")
     if interval > 1:
-        vf.append(f"select='not(mod(n\\,{interval}))'")
-        vf.append("setpts=N/FRAME_RATE/TB")
-    if vf: cmd.extend(["-vf", ",".join(vf)])
-    if max_frames > 0: cmd.extend(["-frames:v", str(max_frames)])
-    cmd.extend(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+        filters.append(f"select=not(mod(n\\,{interval}))")
+        filters.append(f"setpts=N/({output_rate:.9f}*TB)")
+    if output_width != source_width or output_height != source_height:
+        filters.append(f"scale={output_width}:{output_height}")
+    if filters:
+        command += ["-vf", ",".join(filters)]
+    if frame_cap > 0:
+        command += ["-frames:v", str(frame_cap)]
+    command += ["-vsync", "0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
 
-    ow, oh = sw, sh
-    if tw > 0 and th > 0: ow, oh = tw, th
-    elif tw > 0:
-        ow = tw; oh = int(round(sh * tw / sw))
-        if oh % 2: oh += 1
-    elif th > 0:
-        oh = th; ow = int(round(sw * th / sh))
-        if ow % 2: ow += 1
-
-    frame_size = ow * oh * 3
-    if frame_size == 0: return None, 0, 0
-
-    est_total = expected_total
-    if max_frames > 0:
-        est_total = min(max_frames, est_total) if est_total > 0 else max_frames
-    if interval > 1 and est_total > 0: est_total = max(1, est_total // interval)
-    if est_total <= 0: est_total = 100
-
-    # 直接预分配 float32，每帧 uint8→float32 即时转换，不堆积中间数据
-    per_frame_mb = oh * ow * 3 * 4 / 1024 / 1024
-    est_mem_mb = per_frame_mb * est_total
-    print(f"[B站-此生已陷] 💾 {est_total}帧 {ow}x{oh} float32约{est_mem_mb:.0f}MB")
-
-    alloc = min(est_total, 100000)
-    result = torch.empty(alloc, oh, ow, 3, dtype=torch.float32)
-
-    proc = _run_popen(cmd)
+    frame_size = output_width * output_height * 3
+    if frame_size <= 0:
+        raise MediaLoaderError("计算出的输出尺寸无效")
+    float_frame_bytes = output_height * output_width * 3 * 4
+    safe_allocation_limit = max(1, budget_bytes // max(1, float_frame_bytes))
+    allocation = min(
+        safe_allocation_limit,
+        max(1, expected_frames + max(2, int(math.ceil(expected_frames * 0.01)))),
+    )
+    if frame_cap > 0:
+        allocation = min(allocation, frame_cap)
+    allocation = max(1, allocation)
+    result = torch.empty((allocation, output_height, output_width, 3), dtype=torch.float32)
     count = 0
-    buf = b""
-    CHUNK = max(frame_size * 8, 1024 * 1024)
-    read_start = time.time()
-    READ_TIMEOUT = 300
+    buffer = bytearray()
+    data_queue: queue.Queue = queue.Queue(maxsize=4)
+    stopped = threading.Event()
 
-    try:
-        while True:
-            if time.time() - read_start > READ_TIMEOUT:
-                print(f"[B站-此生已陷] ⚠️ 读取超时 ({READ_TIMEOUT}s)，强制终止")
-                try: proc.kill()
-                except: pass
-                proc.wait()
+    with tempfile.TemporaryFile() as stderr_file:
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                **subprocess_options(),
+            )
+        except OSError as exc:
+            raise MediaLoaderError(f"无法启动 FFmpeg 视频解码器: {exc}") from exc
+
+        def reader():
+            def emit(value):
+                while not stopped.is_set():
+                    try:
+                        data_queue.put(value, timeout=0.2)
+                        return
+                    except queue.Full:
+                        continue
+            try:
+                while not stopped.is_set():
+                    chunk = process.stdout.read(max(frame_size, min(frame_size * 4, 16 * 1024 * 1024)))
+                    emit(chunk)
+                    if not chunk:
+                        break
+            except Exception as exc:
+                emit(exc)
+
+        thread = threading.Thread(target=reader, name="csyx-video-reader", daemon=True)
+        thread.start()
+        last_data = time.monotonic()
+        try:
+            while True:
+                _check_interrupted()
+                try:
+                    item = data_queue.get(timeout=1.0)
+                except queue.Empty:
+                    if time.monotonic() - last_data > 300:
+                        raise MediaLoaderError("FFmpeg 连续 300 秒没有输出，已终止读取")
+                    if process.poll() is not None and data_queue.empty():
+                        break
+                    continue
+                if isinstance(item, Exception):
+                    raise MediaLoaderError(f"视频管道读取失败: {item}")
+                if not item:
+                    break
+                last_data = time.monotonic()
+                buffer.extend(item)
+                while len(buffer) >= frame_size:
+                    remaining_cap = frame_cap - count if frame_cap > 0 else len(buffer) // frame_size
+                    batch_count = min(len(buffer) // frame_size, remaining_cap)
+                    if batch_count <= 0:
+                        stopped.set()
+                        break
+                    required = count + batch_count
+                    if required > result.shape[0]:
+                        new_size = max(required, int(math.ceil(result.shape[0] * 1.5)))
+                        if frame_cap > 0:
+                            new_size = min(new_size, frame_cap)
+                        transient = (result.shape[0] + new_size) * output_height * output_width * 3 * 4
+                        if new_size <= result.shape[0] or transient > budget_bytes:
+                            raise MediaLoaderError(
+                                "视频实际帧数超过元数据估计，安全预算不允许继续扩容；请设置帧数读取上限"
+                            )
+                        grown = torch.empty((new_size, output_height, output_width, 3), dtype=torch.float32)
+                        grown[:count].copy_(result[:count])
+                        result = grown
+                    raw_size = batch_count * frame_size
+                    batch = np.frombuffer(buffer, dtype=np.uint8, count=raw_size).reshape(
+                        batch_count, output_height, output_width, 3
+                    )
+                    source_tensor = torch.from_numpy(batch)
+                    target = result[count:required]
+                    target.copy_(source_tensor)
+                    target.div_(255.0)
+                    del source_tensor, target, batch
+                    del buffer[:raw_size]
+                    count = required
+                    if count == 1 or count % max(1, expected_frames // 100) == 0:
+                        _send_progress(node_id, min(count, expected_frames), expected_frames)
+                if stopped.is_set():
+                    break
+        except Exception:
+            stopped.set()
+            try:
+                process.kill()
+            except Exception:
+                pass
+            raise
+        finally:
+            stopped.set()
+            if frame_cap > 0 and count >= frame_cap and process.poll() is None:
+                try:
+                    process.terminate()
+                except Exception:
+                    pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+            thread.join(timeout=2)
+        error_text = _read_stderr(stderr_file)
+        cap_satisfied = frame_cap > 0 and count >= frame_cap
+        if process.returncode not in (0, 255) and not cap_satisfied:
+            raise MediaLoaderError(f"视频帧解码失败: {error_text or 'FFmpeg 返回错误'}")
+    if count == 0:
+        raise MediaLoaderError("视频没有产生任何可用画面")
+    frames = result[:count]
+    clone_peak = (result.shape[0] + count) * output_height * output_width * 3 * 4
+    if result.shape[0] > count * 1.25 and clone_peak <= budget_bytes:
+        exact = frames.clone()
+        del result
+        frames = exact
+    return frames, output_width, output_height
+
+
+def _parse_wav(data: bytes, sample_rate: int, channels: int):
+    if len(data) < 44 or data[:4] not in (b"RIFF", b"RF64"):
+        raise MediaLoaderError("FFmpeg 返回的 WAV 数据无效")
+    position = 12
+    while position <= len(data) - 8:
+        chunk_id = data[position:position + 4]
+        chunk_size = struct.unpack("<I", data[position + 4:position + 8])[0]
+        if chunk_id == b"data":
+            start = position + 8
+            size = min(chunk_size, len(data) - start)
+            pcm = data[start:start + size]
+            pcm = pcm[: len(pcm) // 4 * 4]
+            samples = np.frombuffer(pcm, dtype=np.float32)
+            sample_count = len(samples) // channels
+            if sample_count <= 0:
                 break
-            data = proc.stdout.read(CHUNK)
-            if not data: break
-            buf += data
-            while len(buf) >= frame_size:
-                raw = buf[:frame_size]
-                buf = buf[frame_size:]
-                if count >= result.shape[0]:
-                    new_size = count + 200
-                    new_t = torch.empty(new_size, oh, ow, 3, dtype=torch.float32)
-                    new_t[:count] = result
-                    result = new_t
-                # uint8 → float32 即时转换，不存 uint8 副本
-                frame_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(oh, ow, 3)
-                result[count] = torch.from_numpy(frame_u8).float().div_(255.0)
-                count += 1
-                if count % max(1, min(10, est_total // 20)) == 0 or count == 1:
-                    _send_progress(node_id, min(count, est_total), est_total)
-        proc.wait()
-    except Exception as e:
-        print(f"[B站-此生已陷] 流式读取异常: {e}")
-        try: proc.kill()
-        except: pass
-
-    if count == 0: return None, 0, 0
-
-    _send_progress(node_id, est_total, est_total)
-    result = result[:count].contiguous()
-    return result, ow, oh
+            samples = samples[: sample_count * channels].reshape(sample_count, channels)
+            return {
+                "waveform": torch.from_numpy(samples.copy()).float().permute(1, 0).unsqueeze(0),
+                "sample_rate": sample_rate,
+            }
+        position += 8 + chunk_size + (chunk_size % 2)
+    raise MediaLoaderError("WAV 数据中没有找到有效音频采样")
 
 
-# ==================== 音频提取 ====================
-def extract_audio(vp, sr=44100, ch=2, start_frame=0, max_frames=0, fps=24.0, target_fps=0, dur=0):
-    cmd = [FFMPEG]
-    if start_frame > 0: cmd.extend(["-ss", f"{start_frame/fps:.4f}"])
-    cmd.extend(["-i", vp, "-v", "quiet", "-vn"])
-    if max_frames > 0:
-        ofps = target_fps if target_fps > 0 else fps
-        cmd.extend(["-t", f"{max_frames/ofps:.4f}"])
-    cmd.extend(["-acodec", "pcm_f32le", "-ar", str(sr), "-ac", str(ch), "-f", "wav", "pipe:1"])
-    stdout, _, _ = run_cmd(cmd, 300)
-    if not stdout or len(stdout) < 100: return None
-    try: return _parse_wav(stdout, sr, ch)
-    except: return None
+def _extract_audio(
+    path: str,
+    sample_rate: int,
+    channels: int,
+    start_seconds: float,
+    duration: float,
+    memory_duration: float | None = None,
+):
+    ensure_audio_memory_safe(sample_rate, channels, duration if memory_duration is None else memory_duration)
+    command = [FFMPEG, "-hide_banner", "-loglevel", "error"]
+    if start_seconds > 0:
+        command += ["-ss", f"{start_seconds:.9f}"]
+    command += ["-i", path, "-vn"]
+    if duration > 0:
+        command += ["-t", f"{duration:.9f}"]
+    command += [
+        "-acodec", "pcm_f32le", "-ar", str(sample_rate), "-ac", str(channels), "-f", "wav", "pipe:1",
+    ]
+    stdout, stderr, code = run_command(command, timeout=300)
+    if code != 0 or len(stdout) < 44:
+        detail = stderr.decode("utf-8", errors="replace")[-2000:]
+        raise MediaLoaderError(f"音频解码失败: {detail or 'FFmpeg 没有返回音频'}")
+    return _parse_wav(stdout, sample_rate, channels)
 
 
-def extract_audio_file(ap, sr=44100, ch=2, start_time=0.0, max_duration=0.0):
-    """提取纯音频文件为 AUDIO dict。"""
-    cmd = [FFMPEG]
-    if start_time > 0: cmd.extend(["-ss", f"{start_time:.4f}"])
-    cmd.extend(["-i", ap, "-v", "quiet", "-vn"])
-    if max_duration > 0: cmd.extend(["-t", f"{max_duration:.4f}"])
-    cmd.extend(["-acodec", "pcm_f32le", "-ar", str(sr), "-ac", str(ch), "-f", "wav", "pipe:1"])
-    stdout, _, _ = run_cmd(cmd, 300)
-    if not stdout or len(stdout) < 100: return None
-    try: return _parse_wav(stdout, sr, ch)
-    except: return None
+def _silent_audio(duration: float, sample_rate: int = 44100, channels: int = 2):
+    samples = max(1, int(round(max(0.0, duration) * sample_rate)))
+    return {"waveform": torch.zeros((1, channels, samples), dtype=torch.float32), "sample_rate": sample_rate}
 
 
-def _parse_wav(data, sr, ch):
-    if len(data) < 44 or data[:4] != b'RIFF': return None
-    pos = 12
-    while pos < len(data) - 8:
-        cid = data[pos:pos+4]; csz = struct.unpack('<I', data[pos+4:pos+8])[0]
-        if cid == b'data':
-            s = pos + 8; sz = min(csz, len(data) - s)
-            pcm = data[s:s+sz]; pcm = pcm[:(len(pcm)//4)*4]
-            a = np.frombuffer(pcm, dtype=np.float32); ns = len(a) // ch
-            if ns == 0: return None
-            a = a[:ns*ch].reshape(ns, ch)
-            return {"waveform": torch.from_numpy(a.copy()).float().permute(1, 0).unsqueeze(0), "sample_rate": sr}
-        pos += 8 + csz
-        if csz % 2: pos += 1
-    return None
+def _fit_audio_duration(audio: dict, duration: float) -> dict:
+    waveform = audio["waveform"]
+    sample_rate = int(audio["sample_rate"])
+    target_samples = max(1, int(round(max(0.0, duration) * sample_rate)))
+    current_samples = int(waveform.shape[-1])
+    if current_samples == target_samples:
+        return audio
+    if current_samples > target_samples:
+        return {"waveform": waveform[..., :target_samples], "sample_rate": sample_rate}
+    padded = torch.zeros(
+        (int(waveform.shape[0]), int(waveform.shape[1]), target_samples),
+        dtype=torch.float32,
+    )
+    if current_samples > 0:
+        padded[..., :current_samples].copy_(waveform)
+    return {"waveform": padded, "sample_rate": sample_rate}
 
 
-def make_silent(dur, sr=44100, ch=2):
-    return {"waveform": torch.zeros(1, ch, max(int(dur * sr), sr)), "sample_rate": sr}
-
-
-# ==================== 视频预览优化 ====================
-def _can_copy_stream(info, start_frame, max_frames, tfps, tw, th):
-    fmt = info.get("format_name", "")
-    if "mp4" not in fmt and "m4a" not in fmt and "mov" not in fmt: return False
-    vcodec = info.get("vcodec", "")
-    if vcodec not in ("h264", "avc", "avc1"): return False
-    if tfps > 0 or tw > 0 or th > 0: return False
-    return True
-
-
-def create_preview(vp, info, sfps, start_frame, max_frames, tfps, tw, th, temp_dir):
+def _load_image(path: str) -> torch.Tensor:
     try:
-        fn = f"csyx_{int(time.time()*1000)}.mp4"
-        fp = os.path.join(temp_dir, fn)
-        has_audio = info.get("has_audio", False)
-        use_copy = _can_copy_stream(info, start_frame, max_frames, tfps, tw, th)
-
-        if use_copy and start_frame == 0 and max_frames == 0:
-            try: os.link(vp, fp)
-            except (OSError, NotImplementedError): shutil.copy2(vp, fp)
-            if os.path.isfile(fp) and os.path.getsize(fp) > 100:
-                print(f"[B站-此生已陷] 🎬 预览(直接复制): {os.path.getsize(fp)/1024:.0f}KB")
-                return fn
-
-        cmd = [FFMPEG, "-y"]
-        if start_frame > 0: cmd.extend(["-ss", f"{start_frame/sfps:.4f}"])
-        cmd.extend(["-i", vp])
-        ofps = tfps if tfps > 0 else sfps
-        if max_frames > 0: cmd.extend(["-t", f"{max_frames/ofps:.4f}"])
-
-        if use_copy:
-            cmd.extend(["-c:v", "copy"])
-            if has_audio: cmd.extend(["-c:a", "copy"])
-            else: cmd.extend(["-an"])
-            cmd.extend(["-movflags", "+faststart", "-v", "quiet", fp])
-        else:
-            vf = []
-            if tfps > 0: vf.append(f"fps={tfps}")
-            if tw > 0 and th > 0: vf.append(f"scale={tw}:{th}")
-            elif tw > 0: vf.append(f"scale={tw}:-2")
-            elif th > 0: vf.append(f"scale=-2:{th}")
-            if vf: cmd.extend(["-vf", ",".join(vf)])
-            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
-                         "-crf", "28", "-movflags", "+faststart"])
-            if has_audio: cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ac", "2"])
-            else: cmd.extend(["-an"])
-            cmd.extend(["-v", "quiet", fp])
-
-        kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 600}
-        if sys.platform == "win32":
-            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-            si = subprocess.STARTUPINFO(); si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            kw["startupinfo"] = si
-        proc = subprocess.run(cmd, **kw)
-        if proc.returncode != 0 or not os.path.isfile(fp) or os.path.getsize(fp) < 100:
-            if use_copy:
-                print("[B站-此生已陷] ⚠️ copy流失败，回退到编码")
-                return _create_preview_encode(vp, has_audio, sfps, start_frame, max_frames, tfps, tw, th, temp_dir)
-            return None
-        mode_str = "copy流" if use_copy else "编码"
-        print(f"[B站-此生已陷] 🎬 预览({mode_str}): {os.path.getsize(fp)/1024:.0f}KB")
-        return fn
-    except: return None
+        with Image.open(path) as source:
+            source.seek(0)
+            ensure_memory_safe(int(source.width), int(source.height), 1, 1)
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            array = np.asarray(image, dtype=np.float32) / 255.0
+    except Exception as exc:
+        raise MediaLoaderError(f"图片解码失败: {exc}") from exc
+    return torch.from_numpy(np.ascontiguousarray(array)).unsqueeze(0)
 
 
-def _create_preview_encode(vp, has_audio, sfps, start_frame, max_frames, tfps, tw, th, temp_dir):
-    try:
-        fn = f"csyx_{int(time.time()*1000)}_enc.mp4"
-        fp = os.path.join(temp_dir, fn)
-        cmd = [FFMPEG, "-y"]
-        if start_frame > 0: cmd.extend(["-ss", f"{start_frame/sfps:.4f}"])
-        cmd.extend(["-i", vp])
-        ofps = tfps if tfps > 0 else sfps
-        if max_frames > 0: cmd.extend(["-t", f"{max_frames/ofps:.4f}"])
-        vf = []
-        if tfps > 0: vf.append(f"fps={tfps}")
-        if tw > 0 and th > 0: vf.append(f"scale={tw}:{th}")
-        elif tw > 0: vf.append(f"scale={tw}:-2")
-        elif th > 0: vf.append(f"scale=-2:{th}")
-        if vf: cmd.extend(["-vf", ",".join(vf)])
-        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
-                     "-crf", "28", "-movflags", "+faststart"])
-        if has_audio: cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ac", "2"])
-        else: cmd.extend(["-an"])
-        cmd.extend(["-v", "quiet", fp])
-        kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "timeout": 600}
-        if sys.platform == "win32":
-            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-            si = subprocess.STARTUPINFO(); si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            kw["startupinfo"] = si
-        proc = subprocess.run(cmd, **kw)
-        if proc.returncode != 0 or not os.path.isfile(fp) or os.path.getsize(fp) < 100: return None
-        print(f"[B站-此生已陷] 🎬 预览(回退编码): {os.path.getsize(fp)/1024:.0f}KB")
-        return fn
-    except: return None
-
-
-# ==================== 文件扫描 ====================
-def _get_input_video_files():
-    files = []
-    input_dir = folder_paths.get_input_directory()
-    if not os.path.isdir(input_dir): return files
-    for f in sorted(os.listdir(input_dir)):
-        if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS: files.append(f)
-    return files
-
-
-def _get_input_image_files():
-    files = []
-    input_dir = folder_paths.get_input_directory()
-    if not os.path.isdir(input_dir): return files
-    for f in sorted(os.listdir(input_dir)):
-        if os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS: files.append(f)
-    return files
-
-
-def _get_input_audio_files():
-    files = []
-    input_dir = folder_paths.get_input_directory()
-    if not os.path.isdir(input_dir): return files
-    for f in sorted(os.listdir(input_dir)):
-        if os.path.splitext(f)[1].lower() in AUDIO_EXTENSIONS: files.append(f)
-    return files
-
-
-# ==================== 图片加载工具 ====================
-def _load_image(path):
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
-    if hasattr(img, "n_frames") and img.n_frames > 1:
-        img.seek(0)
-    img = img.convert("RGB")
-    img_np = np.array(img).astype(np.float32) / 255.0
-    img_tensor = torch.from_numpy(img_np).unsqueeze(0)
-    return img_tensor
-
-
-# ==================== API 路由 ====================
+# API routes are registered only when ComfyUI's server is available.
 try:
     from aiohttp import web
     import server
 
+    def _preview_error(kind: str, exc: Exception):
+        print(f"[B站-此生已陷] [WARN] {kind} preview failed: {type(exc).__name__}: {exc}")
+        return web.json_response({"error": "预览请求无效或生成失败"}, status=400)
+
     @server.PromptServer.instance.routes.get("/csyx/video_list")
-    async def get_video_list(request):
-        return web.json_response({"files": _get_input_video_files()})
+    async def csyx_video_list(request):
+        return web.json_response({"files": _input_files(VIDEO_EXTENSIONS)})
 
     @server.PromptServer.instance.routes.get("/csyx/image_list")
-    async def get_image_list(request):
-        return web.json_response({"files": _get_input_image_files()})
+    async def csyx_image_list(request):
+        return web.json_response({"files": _input_files(PIL_IMAGE_EXTENSIONS)})
 
     @server.PromptServer.instance.routes.get("/csyx/audio_list")
-    async def get_audio_list(request):
-        return web.json_response({"files": _get_input_audio_files()})
-except Exception as e:
-    print(f"[B站-此生已陷] [WARN] API路由注册失败: {e}")
+    async def csyx_audio_list(request):
+        return web.json_response({"files": _input_files(AUDIO_EXTENSIONS)})
+
+    @server.PromptServer.instance.routes.get("/csyx/video_preview")
+    async def csyx_video_preview(request):
+        try:
+            relative = request.rel_url.query.get("filename", "")
+            path = resolve_under_root(folder_paths.get_input_directory(), relative)
+            info = await asyncio.to_thread(probe_media, path, FFPROBE)
+            if not info.get("width") or not info.get("height"):
+                raise MediaLoaderError("所选文件没有可用视频流")
+            preview = await asyncio.to_thread(_video_preview, path, relative, info, False)
+            return web.json_response({"preview": preview, "info": info})
+        except Exception as exc:
+            return _preview_error("video", exc)
+
+    @server.PromptServer.instance.routes.get("/csyx/image_preview")
+    async def csyx_image_preview(request):
+        try:
+            relative = request.rel_url.query.get("filename", "")
+            path = resolve_under_root(folder_paths.get_input_directory(), relative)
+            preview = await asyncio.to_thread(_image_preview_with_size, path, relative, False)
+            return web.json_response({"preview": preview})
+        except Exception as exc:
+            return _preview_error("image", exc)
+
+    @server.PromptServer.instance.routes.get("/csyx/audio_preview")
+    async def csyx_audio_preview(request):
+        try:
+            relative = request.rel_url.query.get("filename", "")
+            path = resolve_under_root(folder_paths.get_input_directory(), relative)
+            info = await asyncio.to_thread(probe_media, path, FFPROBE)
+            if not info.get("has_audio"):
+                raise MediaLoaderError("所选文件没有可用音频流")
+            preview = await asyncio.to_thread(_audio_preview, path, relative, False)
+            return web.json_response({"preview": preview, "info": info})
+        except Exception as exc:
+            return _preview_error("audio", exc)
+except Exception as exc:
+    print(f"[B站-此生已陷] [WARN] API 路由注册失败: {exc}")
 
 
-# ==================== 索引计算（共用） ====================
-def _calc_index(counters, uid, suffix, vidx, mode, total):
-    key = str(uid) + suffix
-    if mode == "固定":
-        counters.pop(key, None)
-        return min(vidx, total - 1)
-    if mode == "递增":
-        if key not in counters: counters[key] = vidx
-        else: counters[key] += 1
-        return counters[key] % total
-    if mode == "递减":
-        if key not in counters: counters[key] = vidx
-        else: counters[key] -= 1
-        return counters[key] % total
-    if mode == "随机":
-        r = random.randint(0, total - 1)
-        counters[key] = r
-        return r
-    return vidx % total
-
-
-# ==================== 视频加载节点 ====================
 class VideoLoaderNode:
     _counters = {}
 
     @classmethod
     def INPUT_TYPES(cls):
-        vf = _get_input_video_files()
-        if not vf: vf = ["无视频文件"]
+        files = _input_files(VIDEO_EXTENSIONS) or ["无视频文件"]
         return {
             "required": {
                 "批量模式": ("BOOLEAN", {"default": False}),
-                "视频": (vf, {"default": vf[0]}),
-                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "视频文件夹路径，如 D:/videos"}),
+                "视频": (files, {"default": files[0]}),
+                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内相对文件夹，如 videos/批量"}),
                 "视频编号": ("INT", {"default": 0, "min": 0, "max": 99999, "step": 1, "display": "number"}),
                 "索引模式": (["固定", "递增", "递减", "随机"], {"default": "递增"}),
-                "帧数读取上限": ("INT", {"default": 0, "min": 0, "max": 9999999, "step": 1, "display": "number",
-                    "tooltip": "0=读取全部帧，设置数值可限制最大读取帧数，减少显存占用"}),
+                "帧数读取上限": ("INT", {"default": 0, "min": 0, "max": 9999999, "step": 1, "display": "number", "tooltip": "0=读取全部；表示最终输出给后续节点的最大 IMAGE 帧数"}),
                 "起始帧": ("INT", {"default": 0, "min": 0, "max": 9999999, "step": 1, "display": "number"}),
                 "跳过前X帧": ("INT", {"default": 0, "min": 0, "max": 9999999, "step": 1, "display": "number"}),
-                "间隔": ("INT", {"default": 1, "min": 1, "max": 100, "step": 1, "display": "number",
-                    "tooltip": "每隔N帧取1帧，可大幅减少帧数和显存占用"}),
+                "间隔": ("INT", {"default": 1, "min": 1, "max": 100, "step": 1, "display": "number", "tooltip": "每 N 帧取一帧；有效输出帧率同步除以 N，以保持音频时长"}),
                 "强制帧率": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 120.0, "step": 0.01, "display": "number"}),
-                "自定义宽度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "display": "number"}),
-                "自定义高度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "display": "number"}),
+                "自定义宽度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "display": "number", "tooltip": "0=保持原始尺寸；只设置一边时保持宽高比"}),
+                "自定义高度": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "display": "number", "tooltip": "0=保持原始尺寸；只设置一边时保持宽高比"}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -519,112 +543,119 @@ class VideoLoaderNode:
     OUTPUT_NODE = True
 
     @classmethod
-    def IS_CHANGED(cls, **kwargs): return float("NaN")
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        return True
 
     def load_video(self, **kwargs):
-        batch_mode = kwargs.get("批量模式", False)
-        video_file = kwargs.get("视频", "")
-        folder = kwargs.get("文件夹路径", "").strip().strip('"').strip("'")
-        vidx = kwargs.get("视频编号", 0)
-        mode = kwargs.get("索引模式", "递增")
-        mf = kwargs.get("帧数读取上限", 0)
-        sf = kwargs.get("起始帧", 0)
-        skip = kwargs.get("跳过前X帧", 0)
-        interval = kwargs.get("间隔", 1)
-        tfps = kwargs.get("强制帧率", 0.0)
-        tw = kwargs.get("自定义宽度", 0)
-        th = kwargs.get("自定义高度", 0)
-        uid = kwargs.get("unique_id", None)
+        batch_mode = bool(kwargs.get("批量模式", False))
+        path, name, index, relative = _select_media(
+            batch_mode,
+            kwargs.get("视频", ""),
+            kwargs.get("文件夹路径", ""),
+            kwargs.get("视频编号", 0),
+            kwargs.get("索引模式", "递增"),
+            VIDEO_EXTENSIONS,
+            self.__class__._counters,
+            kwargs.get("unique_id"),
+            "video",
+            "无视频文件",
+        )
+        node_id = kwargs.get("unique_id")
+        frame_cap = max(0, int(kwargs.get("帧数读取上限", 0)))
+        start_frame = max(0, int(kwargs.get("起始帧", 0))) + max(0, int(kwargs.get("跳过前X帧", 0)))
+        interval = max(1, int(kwargs.get("间隔", 1)))
+        forced_fps = max(0.0, float(kwargs.get("强制帧率", 0.0)))
+        target_width = max(0, int(kwargs.get("自定义宽度", 0)))
+        target_height = max(0, int(kwargs.get("自定义高度", 0)))
 
-        actual_start = sf + skip
-        idx = 0
+        _send_progress(node_id, 0, 100)
+        info = probe_media(path, FFPROBE)
+        if not info.get("width") or not info.get("height"):
+            raise MediaLoaderError(f"视频没有可解码画面: {name}")
+        output_width, output_height = calculate_output_dimensions(
+            info["width"], info["height"], target_width, target_height
+        )
+        expected = estimate_output_frames(info, start_frame, forced_fps, interval, frame_cap)
+        if expected <= 0:
+            if frame_cap <= 0:
+                raise MediaLoaderError("无法确定视频输出帧数，请设置帧数读取上限")
+            expected = frame_cap
+        plan = ensure_memory_safe(output_width, output_height, expected, interval)
+        print(
+            f"[B站-此生已陷] 视频 {name}: 预计 {expected} 帧 {output_width}x{output_height}，"
+            f"峰值约 {format_bytes(plan['peak_bytes'])}"
+        )
+        frames, output_width, output_height = _extract_video_frames(
+            path, info, start_frame, frame_cap, forced_fps, target_width, target_height,
+            interval, expected, plan["budget_bytes"], node_id,
+        )
+        frame_count = int(frames.shape[0])
+        output_rate = effective_fps(info["fps"], forced_fps, interval)
+        loaded_duration = frame_count / output_rate
 
-        if batch_mode:
-            if not folder: raise ValueError("[B站-此生已陷] ❌ 批量模式下请输入视频文件夹路径！")
-            if not os.path.isdir(folder): raise ValueError(f"[B站-此生已陷] ❌ 文件夹不存在: {folder}")
-            vlist = sorted([f for f in os.listdir(folder) if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS])
-            if not vlist: raise ValueError(f"[B站-此生已陷] ❌ 未找到视频: {folder}")
-            total = len(vlist)
-            idx = _calc_index(self.__class__._counters, uid, "_v", vidx, mode, total)
-            name = vlist[idx]; path = os.path.join(folder, name)
-            print(f"\n[B站-此生已陷] 📹 批量模式 [{idx}/{total-1}] {name} (模式:{mode})")
+        if info.get("has_audio"):
+            audio = _fit_audio_duration(
+                _extract_audio(
+                    path,
+                    int(info.get("audio_sample_rate") or 44100),
+                    int(info.get("audio_channels") or 2),
+                    start_frame / max(float(info["fps"]), 0.001),
+                    loaded_duration,
+                ),
+                loaded_duration,
+            )
         else:
-            if not video_file or video_file == "无视频文件": raise ValueError("[B站-此生已陷] ❌ 请选择或上传一个视频文件！")
-            path = os.path.join(folder_paths.get_input_directory(), video_file); name = video_file
-            if not os.path.isfile(path): raise ValueError(f"[B站-此生已陷] ❌ 视频文件不存在: {path}")
-            print(f"\n[B站-此生已陷] 📹 单文件模式: {name}")
+            audio = _silent_audio(loaded_duration)
 
-        _send_progress(uid, 0, 100)
-        info = get_video_info(path)
-        sw, sh, sfps = info["width"], info["height"], info["fps"]
-        if sw == 0 or sh == 0: raise ValueError(f"[B站-此生已陷] ❌ 无法读取: {name}")
-        print(f"[B站-此生已陷] 📐 {sw}x{sh} {sfps:.1f}fps {info['duration']:.1f}s {info['total_frames']}帧")
-
-        # 短边超过 1080 的视频自动缩放至 1K（可用自定义宽高覆盖）
-        if tw == 0 and th == 0:
-            short = min(sw, sh)
-            if short > 1080:
-                scale = 1080.0 / short
-                tw = int(sw * scale); th = int(sh * scale)
-                tw -= tw % 2; th -= th % 2
-                print(f"[B站-此生已陷] 🔧 自动缩放至1K: {tw}x{th}")
-
-        utfps = tfps if tfps > 0 else 0
-        ofps = tfps if tfps > 0 else sfps
-        read_max = mf if mf > 0 else 0
-        est_total = info["total_frames"]
-        if actual_start > 0 and est_total > 0: est_total = max(0, est_total - actual_start)
-        if read_max > 0: est_total = min(read_max, est_total) if est_total > 0 else read_max
-
-        _send_progress(uid, 1, 100)
-        frames, ow, oh = extract_frames_streaming(path, sw, sh, start_frame=actual_start, max_frames=read_max,
-                                                    fps=sfps, target_fps=utfps, tw=tw, th=th, interval=interval,
-                                                    expected_total=est_total, node_id=uid)
-        if frames is None or frames.shape[0] == 0: raise ValueError(f"[B站-此生已陷] ❌ 提取帧失败: {name}")
-
-        fc = frames.shape[0]
-        _send_progress(uid, 90, 100)
-
-        audio = None
-        if info["has_audio"]:
-            audio = extract_audio(path, sr=info["audio_sample_rate"], ch=info["audio_channels"],
-                                  start_frame=actual_start, max_frames=read_max, fps=sfps, target_fps=utfps, dur=info["duration"])
-        if audio is None: audio = make_silent(fc / ofps if ofps > 0 else 1.0)
-
-        vinfo = {"source_fps": sfps, "source_frame_count": info["total_frames"], "source_duration": info["duration"],
-                 "source_width": sw, "source_height": sh, "loaded_fps": ofps, "loaded_frame_count": fc,
-                 "loaded_duration": fc/ofps if ofps > 0 else 0.0, "loaded_width": ow, "loaded_height": oh}
-        print(f"[B站-此生已陷] ✅ {fc}帧 {ow}x{oh} {ofps:.2f}fps")
-
-        ui = {"actual_index": [idx]}
-        _send_progress(uid, 95, 100)
-
-        if not batch_mode:
-            ui["direct_preview"] = [{"filename": name, "subfolder": "", "type": "input", "format": "video/mp4",
-                                     "width": ow, "height": oh, "fps": ofps, "frames": fc}]
-        else:
-            td = folder_paths.get_temp_directory(); os.makedirs(td, exist_ok=True)
-            mp4 = create_preview(path, info, sfps, actual_start, read_max, tfps, tw, th, td)
-            if mp4: ui["video"] = [{"filename": mp4, "subfolder": "", "type": "temp", "format": "video/mp4",
-                                     "width": ow, "height": oh, "fps": ofps, "frames": fc}]
-
-        _send_progress(uid, 100, 100)
-        return {"ui": ui, "result": (frames, audio, vinfo, ofps, fc)}
+        video_info = {
+            "source_fps": float(info["fps"]),
+            "source_frame_count": int(info.get("total_frames") or 0),
+            "source_duration": float(info.get("duration") or 0.0),
+            "source_width": int(info["width"]),
+            "source_height": int(info["height"]),
+            "loaded_fps": float(output_rate),
+            "loaded_frame_count": frame_count,
+            "loaded_duration": loaded_duration,
+            "loaded_width": output_width,
+            "loaded_height": output_height,
+        }
+        ui = {"actual_index": [index], "video_info": [video_info]}
+        try:
+            preview = _video_preview(path, relative, info, force_proxy=batch_mode)
+            preview.update({
+                "output_width": output_width,
+                "output_height": output_height,
+                "output_fps": output_rate,
+                "output_frames": frame_count,
+            })
+            ui["video_preview"] = [preview]
+            if preview["type"] == "input":
+                ui["direct_preview"] = [preview]
+            else:
+                ui["video"] = [preview]
+        except Exception as exc:
+            preview_error = f"预览生成失败，但实际视频输出已完成: {exc}"
+            print(f"[B站-此生已陷] [WARN] {name}: {preview_error}")
+            ui["preview_error"] = [preview_error]
+        _send_progress(node_id, 100, 100)
+        return {"ui": ui, "result": (frames, audio, video_info, float(output_rate), frame_count)}
 
 
-# ==================== 图片加载节点 ====================
 class ImageLoaderNode:
     _counters = {}
 
     @classmethod
     def INPUT_TYPES(cls):
-        imf = _get_input_image_files()
-        if not imf: imf = ["无图片文件"]
+        files = _input_files(PIL_IMAGE_EXTENSIONS) or ["无图片文件"]
         return {
             "required": {
                 "批量模式": ("BOOLEAN", {"default": False}),
-                "图片": (imf, {"default": imf[0]}),
-                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "图片文件夹路径，如 D:/images"}),
+                "图片": (files, {"default": files[0]}),
+                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内相对文件夹，如 images/批量"}),
                 "图片编号": ("INT", {"default": 0, "min": 0, "max": 99999, "step": 1, "display": "number"}),
                 "索引模式": (["固定", "递增", "递减", "随机"], {"default": "递增"}),
             },
@@ -638,70 +669,56 @@ class ImageLoaderNode:
     OUTPUT_NODE = True
 
     @classmethod
-    def IS_CHANGED(cls, **kwargs): return float("NaN")
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        return True
 
     def load_image(self, **kwargs):
-        batch_mode = kwargs.get("批量模式", False)
-        image_file = kwargs.get("图片", "")
-        folder = kwargs.get("文件夹路径", "").strip().strip('"').strip("'")
-        vidx = kwargs.get("图片编号", 0)
-        mode = kwargs.get("索引模式", "递增")
-        uid = kwargs.get("unique_id", None)
-        idx = 0
-
-        if batch_mode:
-            if not folder: raise ValueError("[B站-此生已陷] ❌ 批量模式下请输入图片文件夹路径！")
-            if not os.path.isdir(folder): raise ValueError(f"[B站-此生已陷] ❌ 文件夹不存在: {folder}")
-            ilist = sorted([f for f in os.listdir(folder) if os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS])
-            if not ilist: raise ValueError(f"[B站-此生已陷] ❌ 未找到图片: {folder}")
-            total = len(ilist)
-            idx = _calc_index(self.__class__._counters, uid, "_i", vidx, mode, total)
-            name = ilist[idx]; path = os.path.join(folder, name)
-            print(f"\n[B站-此生已陷] 🖼️ 批量模式 [{idx}/{total-1}] {name} (模式:{mode})")
-        else:
-            if not image_file or image_file == "无图片文件": raise ValueError("[B站-此生已陷] ❌ 请选择或上传一个图片文件！")
-            path = os.path.join(folder_paths.get_input_directory(), image_file); name = image_file
-            if not os.path.isfile(path): raise ValueError(f"[B站-此生已陷] ❌ 图片文件不存在: {path}")
-            print(f"\n[B站-此生已陷] 🖼️ 单文件模式: {name}")
-
-        img_tensor = _load_image(path)
-        h, w = img_tensor.shape[1], img_tensor.shape[2]
-        print(f"[B站-此生已陷] ✅ {w}x{h}")
-
-        ui = {"actual_index": [idx]}
-        if not batch_mode:
-            ui["preview_image"] = [{"filename": name, "subfolder": "", "type": "input", "width": w, "height": h}]
-        else:
-            td = folder_paths.get_temp_directory(); os.makedirs(td, exist_ok=True)
-            ext = os.path.splitext(name)[1].lower()
-            temp_name = f"csyx_img_{int(time.time()*1000)}{ext}"
-            try: shutil.copy2(path, os.path.join(td, temp_name))
-            except Exception as e: print(f"[B站-此生已陷] ⚠️ 预览复制失败: {e}")
-            if os.path.isfile(os.path.join(td, temp_name)):
-                ui["preview_image"] = [{"filename": temp_name, "subfolder": "", "type": "temp", "width": w, "height": h}]
-
-        return {"ui": ui, "result": (img_tensor,)}
+        batch_mode = bool(kwargs.get("批量模式", False))
+        path, name, index, relative = _select_media(
+            batch_mode,
+            kwargs.get("图片", ""),
+            kwargs.get("文件夹路径", ""),
+            kwargs.get("图片编号", 0),
+            kwargs.get("索引模式", "递增"),
+            PIL_IMAGE_EXTENSIONS,
+            self.__class__._counters,
+            kwargs.get("unique_id"),
+            "image",
+            "无图片文件",
+        )
+        image = _load_image(path)
+        height, width = int(image.shape[1]), int(image.shape[2])
+        ui = {"actual_index": [index]}
+        try:
+            preview = _image_preview(path, relative, force_proxy=batch_mode)
+            preview.update({"width": width, "height": height})
+            ui["preview_image"] = [preview]
+        except Exception as exc:
+            preview_error = f"预览生成失败，但实际图片输出已完成: {exc}"
+            print(f"[B站-此生已陷] [WARN] {name}: {preview_error}")
+            ui["preview_error"] = [preview_error]
+        return {"ui": ui, "result": (image,)}
 
 
-# ==================== 音频加载节点 ====================
 class AudioLoaderNode:
     _counters = {}
 
     @classmethod
     def INPUT_TYPES(cls):
-        af = _get_input_audio_files()
-        if not af: af = ["无音频文件"]
+        files = _input_files(AUDIO_EXTENSIONS) or ["无音频文件"]
         return {
             "required": {
                 "批量模式": ("BOOLEAN", {"default": False}),
-                "音频": (af, {"default": af[0]}),
-                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "音频文件夹路径，如 D:/audio"}),
+                "音频": (files, {"default": files[0]}),
+                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内相对文件夹，如 audio/批量"}),
                 "音频编号": ("INT", {"default": 0, "min": 0, "max": 99999, "step": 1, "display": "number"}),
                 "索引模式": (["固定", "递增", "递减", "随机"], {"default": "递增"}),
-                "起始位置(秒)": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1, "display": "number",
-                    "tooltip": "从第N秒开始读取音频"}),
-                "读取时长(秒)": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1, "display": "number",
-                    "tooltip": "0=读取全部，设置数值可限制最大读取时长"}),
+                "起始位置(秒)": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1, "display": "number"}),
+                "读取时长(秒)": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1, "display": "number"}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -713,63 +730,65 @@ class AudioLoaderNode:
     OUTPUT_NODE = True
 
     @classmethod
-    def IS_CHANGED(cls, **kwargs): return float("NaN")
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        return True
 
     def load_audio(self, **kwargs):
-        batch_mode = kwargs.get("批量模式", False)
-        audio_file = kwargs.get("音频", "")
-        folder = kwargs.get("文件夹路径", "").strip().strip('"').strip("'")
-        aidx = kwargs.get("音频编号", 0)
-        mode = kwargs.get("索引模式", "递增")
-        start_time = kwargs.get("起始位置(秒)", 0.0)
-        max_dur = kwargs.get("读取时长(秒)", 0.0)
-        uid = kwargs.get("unique_id", None)
-        idx = 0
-
-        if batch_mode:
-            if not folder: raise ValueError("[B站-此生已陷] ❌ 批量模式下请输入音频文件夹路径！")
-            if not os.path.isdir(folder): raise ValueError(f"[B站-此生已陷] ❌ 文件夹不存在: {folder}")
-            alist = sorted([f for f in os.listdir(folder) if os.path.splitext(f)[1].lower() in AUDIO_EXTENSIONS])
-            if not alist: raise ValueError(f"[B站-此生已陷] ❌ 未找到音频: {folder}")
-            total = len(alist)
-            idx = _calc_index(self.__class__._counters, uid, "_a", aidx, mode, total)
-            name = alist[idx]; path = os.path.join(folder, name)
-            print(f"\n[B站-此生已陷] 🔊 批量模式 [{idx}/{total-1}] {name} (模式:{mode})")
-        else:
-            if not audio_file or audio_file == "无音频文件": raise ValueError("[B站-此生已陷] ❌ 请选择或上传一个音频文件！")
-            path = os.path.join(folder_paths.get_input_directory(), audio_file); name = audio_file
-            if not os.path.isfile(path): raise ValueError(f"[B站-此生已陷] ❌ 音频文件不存在: {path}")
-            print(f"\n[B站-此生已陷] 🔊 单文件模式: {name}")
-
-        _send_progress(uid, 0, 100)
-        audio = extract_audio_file(path, start_time=start_time, max_duration=max_dur)
-        if audio is None:
-            dur = max_dur if max_dur > 0 else 1.0
-            audio = make_silent(dur)
-            print("[B站-此生已陷] ⚠️ 音频提取失败，使用静默音频")
-
-        sample_rate = audio["sample_rate"]
+        batch_mode = bool(kwargs.get("批量模式", False))
+        path, name, index, relative = _select_media(
+            batch_mode,
+            kwargs.get("音频", ""),
+            kwargs.get("文件夹路径", ""),
+            kwargs.get("音频编号", 0),
+            kwargs.get("索引模式", "递增"),
+            AUDIO_EXTENSIONS,
+            self.__class__._counters,
+            kwargs.get("unique_id"),
+            "audio",
+            "无音频文件",
+        )
+        info = probe_media(path, FFPROBE)
+        if not info.get("has_audio"):
+            raise MediaLoaderError(f"文件没有可解码音频流: {name}")
+        start = max(0.0, float(kwargs.get("起始位置(秒)", 0.0)))
+        duration = max(0.0, float(kwargs.get("读取时长(秒)", 0.0)))
+        decode_duration = duration if duration > 0 else max(0.0, float(info.get("duration") or 0.0) - start)
+        audio = _extract_audio(
+            path,
+            int(info.get("audio_sample_rate") or 44100),
+            int(info.get("audio_channels") or 2),
+            start,
+            duration,
+            decode_duration,
+        )
         waveform = audio["waveform"]
-        if waveform.dim() == 3: channels = waveform.shape[1]
-        elif waveform.dim() == 2: channels = waveform.shape[0]
-        else: channels = 1
-        duration_sec = waveform.shape[-1] / sample_rate if sample_rate > 0 else 0.0
-        print(f"[B站-此生已陷] ✅ {duration_sec:.1f}s {sample_rate}Hz {channels}ch")
-
-        ui = {"actual_index": [idx]}
-        _send_progress(uid, 100, 100)
+        channels = int(waveform.shape[1]) if waveform.ndim == 3 else 1
+        sample_rate = int(audio["sample_rate"])
+        ui = {"actual_index": [index]}
+        try:
+            preview = _audio_preview(path, relative, force_proxy=batch_mode)
+            ui["audio_preview"] = [preview]
+        except Exception as exc:
+            preview_error = f"预览生成失败，但实际音频输出已完成: {exc}"
+            print(f"[B站-此生已陷] [WARN] {name}: {preview_error}")
+            ui["preview_error"] = [preview_error]
         return {"ui": ui, "result": (audio, float(sample_rate), channels)}
 
 
-# ==================== 注册 ====================
 NODE_CLASS_MAPPINGS = {
     "B站-此生已陷-视频加载节点": VideoLoaderNode,
     "B站-此生已陷-图片加载节点": ImageLoaderNode,
     "B站-此生已陷-音频加载节点": AudioLoaderNode,
 }
+
 NODE_DISPLAY_NAME_MAPPINGS = {
     "B站-此生已陷-视频加载节点": "B站-此生已陷-视频加载节点 🎬",
     "B站-此生已陷-图片加载节点": "B站-此生已陷-图片加载节点 🖼️",
     "B站-此生已陷-音频加载节点": "B站-此生已陷-音频加载节点 🔊",
 }
+
 WEB_DIRECTORY = "./js"
