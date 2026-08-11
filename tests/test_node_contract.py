@@ -187,6 +187,7 @@ class NodeContractTests(unittest.TestCase):
             "unique_id": "test-image",
         })
         self.assertEqual(loaded["result"][0].shape, (1, 24, 40, 3))
+        self.assertEqual(loaded["ui"]["batch_mode"], [False])
         self.assertEqual(loaded["ui"]["preview_image"][0]["preview_mode"], "original")
 
     def test_image_output_survives_preview_failure(self):
@@ -301,6 +302,7 @@ class NodeContractTests(unittest.TestCase):
                 "unique_id": "preview-failure-video",
             })
         self.assertEqual(batch_video["result"][4], 2)
+        self.assertEqual(batch_video["ui"]["batch_mode"], [True])
         self.assertIn("实际视频输出已完成", batch_video["ui"]["preview_error"][0])
 
         audio_source = os.path.join(self.temp.name, "standalone.mp3")
@@ -323,6 +325,7 @@ class NodeContractTests(unittest.TestCase):
             "unique_id": "test-audio",
         })
         self.assertAlmostEqual(audio_loaded["result"][0]["waveform"].shape[-1] / 8000, 0.5, delta=0.05)
+        self.assertEqual(audio_loaded["ui"]["batch_mode"], [False])
         self.assertEqual(audio_loaded["ui"]["audio_preview"][0]["preview_mode"], "original")
 
         with mock.patch.object(
@@ -341,6 +344,7 @@ class NodeContractTests(unittest.TestCase):
                 "unique_id": "preview-failure-audio",
             })
         self.assertIn("实际音频输出已完成", batch_audio["ui"]["preview_error"][0])
+        self.assertEqual(batch_audio["ui"]["batch_mode"], [True])
 
 
 if __name__ == "__main__":

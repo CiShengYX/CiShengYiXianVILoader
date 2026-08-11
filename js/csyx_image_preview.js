@@ -8,6 +8,8 @@ import {
     fetchJSON,
     installModeVisibility,
     mediaErrorText,
+    matchesNodeClass,
+    messageMatchesMode,
     refreshCombo,
     scheduleLayout,
     setDOMWidgetHeight,
@@ -267,7 +269,7 @@ function setup(node) {
 app.registerExtension({
     name: "B站-此生已陷.图片加载.可靠预览",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== NODE_NAME) return;
+        if (!matchesNodeClass(nodeType, nodeData, NODE_NAME)) return;
         const originalCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function() {
             originalCreated?.apply(this, arguments);
@@ -287,6 +289,7 @@ app.registerExtension({
         nodeType.prototype.onExecuted = function(message) {
             originalExecuted?.apply(this, arguments);
             setup(this);
+            if (!messageMatchesMode(this, message)) return;
             if (message?.actual_index !== undefined) {
                 const indexWidget = widget(this, "图片编号");
                 if (indexWidget) indexWidget.value = message.actual_index[0];

@@ -11,7 +11,7 @@ const audioPreviewPath = path.join(here, "..", "js", "csyx_audio_preview.js");
 let source = fs.readFileSync(sourcePath, "utf8");
 source = source.replace(/import \{ api \} from [^;]+;/, "");
 source = source.replaceAll("export ", "");
-source += "\nglobalThis.__exports = { setWidgetVisible, setDOMWidgetHeight, ensureNodeHeight, installModeVisibility, descriptorUrl, dataTransferFiles, dataTransferMayContainFiles };";
+source += "\nglobalThis.__exports = { setWidgetVisible, setDOMWidgetHeight, ensureNodeHeight, installModeVisibility, descriptorUrl, dataTransferFiles, dataTransferMayContainFiles, matchesNodeClass, messageMatchesMode };";
 
 const context = {
     api: { apiURL: (value) => `/base${value}` },
@@ -85,6 +85,15 @@ assert.deepEqual(
 assert.equal(helpers.dataTransferMayContainFiles({ types: ["Files"] }), true);
 assert.equal(helpers.dataTransferMayContainFiles({ files: [], items: [{ kind: "file", type: "" }] }), true);
 assert.equal(helpers.dataTransferMayContainFiles({ types: ["text/plain"] }), false);
+
+assert.equal(helpers.matchesNodeClass({ ComfyClass: "目标节点" }, {}, "目标节点"), true);
+assert.equal(helpers.matchesNodeClass({}, { name: "目标节点" }, "目标节点"), true);
+assert.equal(helpers.matchesNodeClass({ comfyClass: "其他节点" }, {}, "目标节点"), false);
+const modeNode = { widgets: [{ name: "批量模式", value: true }] };
+assert.equal(helpers.messageMatchesMode(modeNode, { batch_mode: [true] }), true);
+assert.equal(helpers.messageMatchesMode(modeNode, { batch_mode: [false] }), false);
+assert.equal(helpers.messageMatchesMode(modeNode, {}), true);
+assert.match(source, /response\.status === 413/);
 
 const imagePreviewSource = fs.readFileSync(imagePreviewPath, "utf8");
 assert.match(imagePreviewSource, /function usableImageSelection/);

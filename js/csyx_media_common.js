@@ -86,6 +86,16 @@ export async function fetchJSON(path, signal) {
     return body;
 }
 
+export function matchesNodeClass(nodeType, nodeData, expectedName) {
+    return [nodeData?.name, nodeType?.ComfyClass, nodeType?.comfyClass, nodeType?.type]
+        .some((value) => value === expectedName);
+}
+
+export function messageMatchesMode(node, message) {
+    const reported = message?.batch_mode?.[0];
+    return typeof reported !== "boolean" || reported === Boolean(widget(node, "批量模式")?.value);
+}
+
 export async function uploadMedia(file) {
     const body = new FormData();
     body.append("image", file);
@@ -94,6 +104,9 @@ export async function uploadMedia(file) {
     const response = await api.fetchApi("/upload/image", { method: "POST", body });
     let payload = {};
     try { payload = await response.json(); } catch (_) {}
+    if (response.status === 413) {
+        throw new Error("文件超过当前 ComfyUI/云端平台的上传大小限制，请调高 --max-upload-size 或把文件放入 input 目录");
+    }
     if (!response.ok || !payload.name) throw new Error(payload.error || `上传失败 HTTP ${response.status}`);
     const subfolder = payload.subfolder ? String(payload.subfolder).replaceAll("\\", "/") : "";
     return subfolder ? `${subfolder}/${payload.name}` : payload.name;

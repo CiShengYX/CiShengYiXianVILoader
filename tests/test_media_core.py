@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from PIL import Image
@@ -76,6 +77,28 @@ class TimelineAndMemoryTests(unittest.TestCase):
         self.assertEqual(detected, 16 * media.GiB)
         self.assertFalse(fallback)
         self.assertAlmostEqual(budget / media.GiB, 11.2, places=1)
+
+    def test_small_cloud_instance_keeps_a_working_budget(self):
+        budget, detected, fallback = media.memory_budget(1 * media.GiB)
+        self.assertEqual(detected, 1 * media.GiB)
+        self.assertFalse(fallback)
+        self.assertEqual(budget, 512 * media.MiB)
+
+    def test_cgroup_limit_wins_over_host_memory(self):
+        values = {
+            "/cgroup/memory.max": 2 * media.GiB,
+            "/cgroup/memory.current": 768 * media.MiB,
+        }
+        with mock.patch.object(media, "_cgroup_memory_pairs", return_value=[("/cgroup/memory.max", "/cgroup/memory.current")]), mock.patch.object(
+            media, "_read_memory_value", side_effect=lambda path: values.get(path),
+        ):
+            self.assertEqual(media.cgroup_available_memory_bytes(), 1280 * media.MiB)
+
+    def test_exhausted_cgroup_is_not_mistaken_for_unlimited_memory(self):
+        with mock.patch.object(media, "_cgroup_memory_pairs", return_value=[("limit", "usage")]), mock.patch.object(
+            media, "_read_memory_value", side_effect=[media.GiB, media.GiB],
+        ):
+            self.assertEqual(media.cgroup_available_memory_bytes(), 0)
 
     def test_large_tensor_is_rejected_without_allocation(self):
         with self.assertRaises(media.MemoryBudgetError):
