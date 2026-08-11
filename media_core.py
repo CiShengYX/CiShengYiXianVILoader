@@ -320,9 +320,10 @@ def estimate_output_frames(
 
 
 def available_memory_bytes() -> int | None:
+    candidates: list[int] = []
     try:
         import psutil  # type: ignore
-        return int(psutil.virtual_memory().available)
+        candidates.append(int(psutil.virtual_memory().available))
     except Exception:
         pass
     if sys.platform == "win32":
@@ -342,25 +343,75 @@ def available_memory_bytes() -> int | None:
         status.dwLength = ctypes.sizeof(status)
         try:
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-                return int(status.ullAvailPhys)
+                candidates.append(int(status.ullAvailPhys))
         except Exception:
-            return None
+            pass
     if os.path.isfile("/proc/meminfo"):
         try:
             with open("/proc/meminfo", "r", encoding="ascii") as handle:
                 for line in handle:
                     if line.startswith("MemAvailable:"):
-                        return int(line.split()[1]) * 1024
+                        candidates.append(int(line.split()[1]) * 1024)
+                        break
         except (OSError, ValueError, IndexError):
             pass
-    return None
+    container_available = cgroup_available_memory_bytes()
+    if container_available is not None:
+        candidates.append(container_available)
+    valid = [value for value in candidates if value >= 0]
+    return min(valid) if valid else None
+
+
+def _read_memory_value(path: str) -> int | None:
+    try:
+        value = Path(path).read_text(encoding="ascii").strip()
+        if not value or value == "max":
+            return None
+        numeric = int(value)
+        # cgroup v1 uses very large sentinels to mean "unlimited".
+        return numeric if 0 <= numeric < (1 << 60) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _cgroup_memory_pairs() -> list[tuple[str, str]]:
+    pairs = [
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ]
+    try:
+        for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines():
+            hierarchy, controllers, relative = line.split(":", 2)
+            relative = relative.lstrip("/")
+            if hierarchy == "0" and not controllers:
+                base = os.path.join("/sys/fs/cgroup", relative)
+                pairs.append((os.path.join(base, "memory.max"), os.path.join(base, "memory.current")))
+            elif "memory" in controllers.split(","):
+                base = os.path.join("/sys/fs/cgroup/memory", relative)
+                pairs.append((os.path.join(base, "memory.limit_in_bytes"), os.path.join(base, "memory.usage_in_bytes")))
+    except (OSError, ValueError):
+        pass
+    return list(dict.fromkeys(pairs))
+
+
+def cgroup_available_memory_bytes() -> int | None:
+    available = []
+    for limit_path, usage_path in _cgroup_memory_pairs():
+        limit = _read_memory_value(limit_path)
+        usage = _read_memory_value(usage_path)
+        if limit is None or usage is None:
+            continue
+        available.append(max(0, limit - usage))
+    return min(available) if available else None
 
 
 def memory_budget(available: int | None = None) -> tuple[int, int | None, bool]:
     detected = available if available is not None else available_memory_bytes()
     if detected is None:
         return 2 * GiB, None, True
-    reserve = max(2 * GiB, int(detected * 0.30))
+    minimum_working_budget = min(256 * MiB, detected)
+    desired_reserve = max(512 * MiB, int(detected * 0.30))
+    reserve = min(desired_reserve, max(0, detected - minimum_working_budget))
     return max(0, detected - reserve), detected, False
 
 

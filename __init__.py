@@ -623,7 +623,7 @@ class VideoLoaderNode:
             "loaded_width": output_width,
             "loaded_height": output_height,
         }
-        ui = {"actual_index": [index], "video_info": [video_info]}
+        ui = {"actual_index": [index], "video_info": [video_info], "batch_mode": [batch_mode]}
         try:
             preview = _video_preview(path, relative, info, force_proxy=batch_mode)
             preview.update({
@@ -692,7 +692,7 @@ class ImageLoaderNode:
         )
         image = _load_image(path)
         height, width = int(image.shape[1]), int(image.shape[2])
-        ui = {"actual_index": [index]}
+        ui = {"actual_index": [index], "batch_mode": [batch_mode]}
         try:
             preview = _image_preview(path, relative, force_proxy=batch_mode)
             preview.update({"width": width, "height": height})
@@ -768,7 +768,7 @@ class AudioLoaderNode:
         waveform = audio["waveform"]
         channels = int(waveform.shape[1]) if waveform.ndim == 3 else 1
         sample_rate = int(audio["sample_rate"])
-        ui = {"actual_index": [index]}
+        ui = {"actual_index": [index], "batch_mode": [batch_mode]}
         try:
             preview = _audio_preview(path, relative, force_proxy=batch_mode)
             ui["audio_preview"] = [preview]

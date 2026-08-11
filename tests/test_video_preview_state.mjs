@@ -11,7 +11,7 @@ let source = fs.readFileSync(scriptPath, "utf8");
 source = source
     .replace(/^import\s+\{\s*app\s*\}\s+from\s+"[^"]+";\s*/m, "")
     .replace(/import\s+\{[\s\S]*?\}\s+from\s+"\.\/csyx_media_common\.js";\s*/, "");
-source += "\nglobalThis.__videoPreviewTest = { clampPreviewTime, requestSeek, applyPendingSeek, settleSeek, startWidgetFrameAtTime, frameCapAtTime };\n";
+source += "\nglobalThis.__videoPreviewTest = { clampPreviewTime, requestSeek, applyPendingSeek, settleSeek, startWidgetFrameAtTime, frameCapAtTime, resetRangeForModeTransition, messageMatchesMode, applyVideoMode };\n";
 
 const animationFrames = new Map();
 let nextAnimationFrame = 1;
@@ -27,14 +27,23 @@ const context = {
     fetchJSON: noop,
     installModeVisibility: noop,
     mediaErrorText: () => "",
-    numberValue: (_node, _name, fallback = 0) => fallback,
+    matchesNodeClass: () => true,
+    messageMatchesMode: (node, message) => {
+        const reported = message?.batch_mode?.[0];
+        const current = node.widgets?.find((item) => item.name === "批量模式")?.value;
+        return typeof reported !== "boolean" || reported === Boolean(current);
+    },
+    numberValue: (node, name, fallback = 0) => node.widgets?.find((item) => item.name === name)?.value ?? fallback,
     refreshCombo: noop,
     scheduleLayout: noop,
     setDOMWidgetHeight: noop,
-    setWidgetValue: noop,
+    setWidgetValue: (node, name, value) => {
+        const item = node.widgets?.find((candidate) => candidate.name === name);
+        if (item) item.value = value;
+    },
     stopPointerPropagation: noop,
     uploadMedia: noop,
-    widget: () => null,
+    widget: (node, name) => node.widgets?.find((item) => item.name === name) || null,
     wrapWidgetCallback: noop,
     requestAnimationFrame(callback) {
         const id = nextAnimationFrame++;
@@ -59,6 +68,9 @@ const {
     settleSeek,
     startWidgetFrameAtTime,
     frameCapAtTime,
+    resetRangeForModeTransition,
+    messageMatchesMode,
+    applyVideoMode,
 } = context.__videoPreviewTest;
 
 function makeNode() {
@@ -91,6 +103,48 @@ assert.equal(clampPreviewTime(makeNode(), 12), 10);
     assert.equal(startWidgetFrameAtTime(range, 9), 189, "start handle crossed the end boundary");
     assert.equal(frameCapAtTime(range, 6), 100, "end handle did not convert time to output-frame cap");
     assert.equal(frameCapAtTime(range, 20), 200, "end handle exceeded media duration");
+}
+
+{
+    let pointerCancelled = 0;
+    let requestAborted = 0;
+    const node = makeNode();
+    node.widgets = [
+        { name: "批量模式", value: true },
+        { name: "起始帧", value: 42 },
+        { name: "帧数读取上限", value: 88 },
+    ];
+    node._csyxVideo.pause = noop;
+    node._csyxVideo.removeAttribute = noop;
+    node._csyxVideo.load = noop;
+    node._csyxVideo.dataset = {};
+    node._csyxVideo.style = {};
+    node._csyxStatus = { textContent: "" };
+    node.size = [360, 300];
+
+    applyVideoMode(node, true);
+    assert.equal(node.widgets[1].value, 42, "initial batch workflow load must preserve saved start boundary");
+    assert.equal(node.widgets[2].value, 88, "initial batch workflow load must preserve saved end boundary");
+
+    node._csyxActivePointerCancel = () => { pointerCancelled += 1; };
+    node._csyxPreviewRequest = { abort: () => { requestAborted += 1; } };
+    node._csyxPendingSeekTime = 3;
+    node.widgets[0].value = false;
+    applyVideoMode(node, false);
+    assert.equal(node.widgets[1].value, 0, "mode switch must reset the dragged start boundary");
+    assert.equal(node.widgets[2].value, 0, "mode switch must reset the dragged end boundary");
+    assert.equal(pointerCancelled, 1, "mode switch must terminate an in-progress range drag");
+    assert.equal(requestAborted, 1, "mode switch must abort an obsolete preview");
+    assert.equal(node._csyxPendingSeekTime, null);
+
+    node.widgets[1].value = 7;
+    node.widgets[2].value = 13;
+    applyVideoMode(node, false);
+    assert.equal(node.widgets[1].value, 7, "reapplying the same mode must not reset the range");
+    assert.equal(node.widgets[2].value, 13, "reapplying the same mode must not reset the cap");
+    assert.equal(messageMatchesMode(node, { batch_mode: [false] }), true);
+    assert.equal(messageMatchesMode(node, { batch_mode: [true] }), false);
+    assert.equal(messageMatchesMode(node, {}), true, "older backend messages must remain compatible");
 }
 
 {
@@ -129,5 +183,7 @@ assert.match(frontendSource, /installBoundaryDrag\(endMarker, "end"\)/);
 assert.match(frontendSource, /setPointerCapture/);
 assert.match(frontendSource, /touch-action:none/);
 assert.match(frontendSource, /role", "slider"/);
+assert.match(frontendSource, /if \(modeChanged\) resetRangeForModeTransition\(node\)/);
+assert.match(frontendSource, /if \(!messageMatchesMode\(this, message\)\) return/);
 
 console.log("video preview state tests: ok");

@@ -8,6 +8,8 @@ import {
     fetchJSON,
     installModeVisibility,
     mediaErrorText,
+    matchesNodeClass,
+    messageMatchesMode,
     numberValue,
     refreshCombo,
     scheduleLayout,
@@ -42,7 +44,7 @@ function acceptsVideoDrag(event) {
 
 function previewDuration(node) {
     const mediaDuration = Number(node._csyxVideo?.duration);
-    if (Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration;
+    if (!node._csyxIgnoreVideoDuration && Number.isFinite(mediaDuration) && mediaDuration > 0) return mediaDuration;
     return Math.max(0, Number(timeline(node).duration || 0));
 }
 
@@ -145,7 +147,8 @@ function outputDimensions(node) {
 function timeline(node) {
     const info = node._csyxVideoInfo || {};
     const sourceFps = Math.max(0.001, Number(info.fps || 24));
-    const duration = Math.max(0, Number(info.duration || node._csyxVideo?.duration || 0));
+    const mediaDuration = node._csyxIgnoreVideoDuration ? 0 : node._csyxVideo?.duration;
+    const duration = Math.max(0, Number(info.duration || mediaDuration || 0));
     const totalFrames = Math.max(1, Number(info.total_frames || Math.round(duration * sourceFps) || 1));
     const skip = Math.max(0, numberValue(node, "跳过前X帧", 0));
     const startWidget = Math.max(0, numberValue(node, "起始帧", 0));
@@ -200,6 +203,28 @@ function setEndBoundaryTime(node, value, immediate = false) {
     return after.endTime;
 }
 
+function cancelActivePointer(node) {
+    const cancel = node._csyxActivePointerCancel;
+    node._csyxActivePointerCancel = null;
+    try { cancel?.(); } catch (_) {}
+}
+
+function invalidatePreviewWork(node) {
+    node._csyxPreviewGeneration = (node._csyxPreviewGeneration || 0) + 1;
+    node._csyxPreviewRequest?.abort();
+    node._csyxPreviewRequest = null;
+    node._csyxUploadGeneration = (node._csyxUploadGeneration || 0) + 1;
+    cancelActivePointer(node);
+    cancelScheduledSeek(node);
+    node._csyxPendingSeekTime = null;
+    node._csyxSeekInFlight = null;
+}
+
+function resetRangeForModeTransition(node) {
+    setWidgetValue(node, "起始帧", 0);
+    setWidgetValue(node, "帧数读取上限", 0);
+}
+
 function updateControls(node) {
     const video = node._csyxVideo;
     if (!video) return;
@@ -252,6 +277,7 @@ function updateLayout(node) {
 
 function loadDescriptor(node, descriptor, info) {
     if (!descriptor?.filename || !node._csyxVideo) return;
+    node._csyxIgnoreVideoDuration = false;
     if (info) node._csyxVideoInfo = info;
     node._csyxPreviewMode = descriptor.preview_mode || "original";
     node._csyxAspect = Number(info?.width || descriptor.width || 16) / Math.max(1, Number(info?.height || descriptor.height || 9));
@@ -304,16 +330,37 @@ async function requestPreview(node, filename) {
     }
 }
 
-function clearVideo(node) {
-    node._csyxPreviewRequest?.abort();
-    cancelScheduledSeek(node);
-    node._csyxPendingSeekTime = null;
-    node._csyxSeekInFlight = null;
+function clearVideo(node, discardInfo = false) {
+    invalidatePreviewWork(node);
+    if (discardInfo) {
+        node._csyxVideoInfo = null;
+        node._csyxPreviewMode = null;
+        node._csyxAspect = 16 / 9;
+        node._csyxIgnoreVideoDuration = true;
+    }
     if (!node._csyxVideo) return;
     node._csyxVideo.pause();
     node._csyxVideo.removeAttribute("src");
     delete node._csyxVideo.dataset.csyxSrc;
     node._csyxVideo.load();
+}
+
+function applyVideoMode(node, batch) {
+    const previousMode = node._csyxBatchMode;
+    const modeChanged = typeof previousMode === "boolean" && previousMode !== batch;
+    node._csyxBatchMode = batch;
+
+    if (batch || modeChanged) clearVideo(node, true);
+    if (modeChanged) resetRangeForModeTransition(node);
+
+    if (batch) {
+        if (node._csyxStatus) node._csyxStatus.textContent = "批量模式：执行后显示当前文件预览";
+    } else {
+        const selected = widget(node, "视频")?.value || node.properties?._csyxVideoSelection;
+        if (selected && selected !== "无视频文件") requestPreview(node, selected);
+    }
+    updateControls(node);
+    updateLayout(node);
 }
 
 function ensurePanel(node) {
@@ -507,23 +554,30 @@ function ensurePanel(node) {
             if (event.button != null && event.button !== 0) return;
             event.preventDefault();
             event.stopPropagation();
-            marker.setPointerCapture?.(event.pointerId);
+            cancelActivePointer(node);
+            const pointerId = event.pointerId;
+            marker.setPointerCapture?.(pointerId);
             applyBoundary(event);
             const move = (current) => {
                 current.preventDefault();
                 applyBoundary(current);
             };
-            const cleanup = (current) => {
-                try { marker.releasePointerCapture?.(current.pointerId); } catch (_) {}
+            let active = true;
+            const cleanup = () => {
+                if (!active) return;
+                active = false;
+                try { marker.releasePointerCapture?.(pointerId); } catch (_) {}
                 marker.removeEventListener("pointermove", move);
                 marker.removeEventListener("pointerup", up);
                 marker.removeEventListener("pointercancel", cancel);
+                if (node._csyxActivePointerCancel === cleanup) node._csyxActivePointerCancel = null;
             };
             const up = (current) => {
                 applyBoundary(current, true);
-                cleanup(current);
+                cleanup();
             };
-            const cancel = (current) => cleanup(current);
+            const cancel = () => cleanup();
+            node._csyxActivePointerCancel = cleanup;
             marker.addEventListener("pointermove", move);
             marker.addEventListener("pointerup", up);
             marker.addEventListener("pointercancel", cancel);
@@ -553,25 +607,32 @@ function ensurePanel(node) {
         if (event.button != null && event.button !== 0) return;
         event.preventDefault();
         event.stopPropagation();
+        cancelActivePointer(node);
         const rect = seek.getBoundingClientRect();
         const seekTo = (current, immediate = false) => {
             const percent = Math.max(0, Math.min(1, (current.clientX - rect.left) / Math.max(1, rect.width)));
             requestSeek(node, percent * previewDuration(node), immediate);
         };
-        seek.setPointerCapture?.(event.pointerId);
+        const pointerId = event.pointerId;
+        seek.setPointerCapture?.(pointerId);
         seekTo(event);
         const move = (current) => seekTo(current);
-        const cleanupPointer = (current) => {
-            try { seek.releasePointerCapture?.(current.pointerId); } catch (_) {}
+        let active = true;
+        const cleanupPointer = () => {
+            if (!active) return;
+            active = false;
+            try { seek.releasePointerCapture?.(pointerId); } catch (_) {}
             seek.removeEventListener("pointermove", move);
             seek.removeEventListener("pointerup", up);
             seek.removeEventListener("pointercancel", cancel);
+            if (node._csyxActivePointerCancel === cleanupPointer) node._csyxActivePointerCancel = null;
         };
         const up = (current) => {
             seekTo(current, true);
-            cleanupPointer(current);
+            cleanupPointer();
         };
-        const cancel = (current) => cleanupPointer(current);
+        const cancel = () => cleanupPointer();
+        node._csyxActivePointerCancel = cleanupPointer;
         seek.addEventListener("pointermove", move);
         seek.addEventListener("pointerup", up);
         seek.addEventListener("pointercancel", cancel);
@@ -593,18 +654,22 @@ function ensurePanel(node) {
 async function handleUpload(node, file) {
     if (node._csyxUploading) return;
     node._csyxUploading = true;
+    const generation = node._csyxUploadGeneration || 0;
     if (node._csyxStatus) {
         node._csyxStatus.textContent = `正在上传：${file.name}`;
         node._csyxStatus.dataset.kind = "loading";
     }
     try {
         const filename = await uploadMedia(file);
+        if (generation !== (node._csyxUploadGeneration || 0)) return;
         const values = await refreshCombo(node, "视频", "/csyx/video_list", filename);
+        if (generation !== (node._csyxUploadGeneration || 0)) return;
         if (!values.includes(filename)) throw new Error("当前 FFmpeg 环境不支持该视频扩展名");
         const combo = widget(node, "视频");
         if (combo) combo.value = filename;
         await requestPreview(node, filename);
     } catch (error) {
+        if (generation !== (node._csyxUploadGeneration || 0)) return;
         const text = mediaErrorText(error);
         if (node._csyxStatus) node._csyxStatus.textContent = `上传失败：${text}`;
         console.error("[CSYX] video upload:", error);
@@ -649,17 +714,7 @@ function setup(node) {
         node,
         ["文件夹路径", "视频编号", "索引模式"],
         ["视频", "选择视频上传"],
-        (batch) => {
-            if (batch) {
-                clearVideo(node);
-                if (node._csyxStatus) node._csyxStatus.textContent = "批量模式：执行后显示当前文件预览";
-            } else {
-                const selected = widget(node, "视频")?.value || node.properties?._csyxVideoSelection;
-                if (selected && selected !== "无视频文件") requestPreview(node, selected);
-            }
-            updateControls(node);
-            updateLayout(node);
-        },
+        (batch) => applyVideoMode(node, batch),
     );
     wrapWidgetCallback(node, "视频", "_csyxVideoWrapped", (value) => requestPreview(node, value));
     for (const name of ["起始帧", "跳过前X帧", "帧数读取上限", "间隔", "强制帧率", "自定义宽度", "自定义高度"]) {
@@ -672,7 +727,7 @@ function setup(node) {
 app.registerExtension({
     name: "B站-此生已陷.视频加载.可靠预览",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== NODE_NAME) return;
+        if (!matchesNodeClass(nodeType, nodeData, NODE_NAME)) return;
         const originalCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function() {
             originalCreated?.apply(this, arguments);
@@ -692,6 +747,7 @@ app.registerExtension({
         nodeType.prototype.onExecuted = function(message) {
             originalExecuted?.apply(this, arguments);
             setup(this);
+            if (!messageMatchesMode(this, message)) return;
             if (message?.actual_index !== undefined) {
                 const indexWidget = widget(this, "视频编号");
                 if (indexWidget) indexWidget.value = message.actual_index[0];
