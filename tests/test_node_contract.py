@@ -202,7 +202,7 @@ class NodeContractTests(unittest.TestCase):
             loaded = self.package.ImageLoaderNode().load_image(**{
                 "批量模式": True,
                 "图片": "",
-                "文件夹路径": batch.name,
+                "文件夹路径": str(batch),
                 "图片编号": 0,
                 "索引模式": "固定",
                 "unique_id": "preview-failure-image",
@@ -289,7 +289,7 @@ class NodeContractTests(unittest.TestCase):
             batch_video = self.package.VideoLoaderNode().load_video(**{
                 "批量模式": True,
                 "视频": "",
-                "文件夹路径": ".",
+                "文件夹路径": self.temp.name,
                 "视频编号": 0,
                 "索引模式": "固定",
                 "帧数读取上限": 2,
@@ -336,7 +336,7 @@ class NodeContractTests(unittest.TestCase):
             batch_audio = self.package.AudioLoaderNode().load_audio(**{
                 "批量模式": True,
                 "音频": "",
-                "文件夹路径": ".",
+                "文件夹路径": self.temp.name,
                 "音频编号": 0,
                 "索引模式": "固定",
                 "起始位置(秒)": 0,

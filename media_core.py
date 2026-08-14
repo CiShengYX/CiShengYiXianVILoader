@@ -112,10 +112,43 @@ def resolve_directory_under_root(root: str, relative_folder: str) -> str:
     if not isinstance(relative_folder, str) or not relative_folder.strip():
         raise MediaLoaderError("文件夹为空")
     value = relative_folder.strip().strip('"').strip("'").replace("\\", "/")
-    if os.path.isabs(value):
-        raise MediaLoaderError("批量文件夹必须是 ComfyUI input 下的相对路径")
     root_real = os.path.realpath(root)
-    candidate = os.path.realpath(os.path.join(root_real, value.replace("/", os.sep)))
+
+    # Workflows are frequently moved between Windows, Linux and cloud ComfyUI
+    # instances. Accept an absolute path only when it refers to an input folder,
+    # then remap the portion after `input` onto this instance's input root.
+    # This keeps saved workflows portable without permitting arbitrary host reads.
+    windows_absolute = bool(re.match(r"^[A-Za-z]:/", value)) or value.startswith("//")
+    native_absolute = os.path.isabs(value)
+    if native_absolute:
+        absolute_candidate = os.path.realpath(value.replace("/", os.sep))
+        try:
+            already_inside = os.path.commonpath((root_real, absolute_candidate)) == root_real
+        except ValueError:
+            already_inside = False
+        if already_inside:
+            candidate = absolute_candidate
+        else:
+            parts = [part for part in value.split("/") if part]
+            input_positions = [index for index, part in enumerate(parts) if part.casefold() == "input"]
+            if not input_positions:
+                raise MediaLoaderError("批量文件夹必须位于 ComfyUI input 目录内")
+            portable_parts = parts[input_positions[-1] + 1:]
+            candidate = os.path.realpath(os.path.join(root_real, *portable_parts))
+    elif windows_absolute:
+        parts = [part for part in value.split("/") if part]
+        input_positions = [index for index, part in enumerate(parts) if part.casefold() == "input"]
+        if not input_positions:
+            raise MediaLoaderError("批量文件夹必须位于 ComfyUI input 目录内")
+        portable_parts = parts[input_positions[-1] + 1:]
+        candidate = os.path.realpath(os.path.join(root_real, *portable_parts))
+    else:
+        parts = [part for part in value.split("/") if part not in ("", ".")]
+        input_positions = [index for index, part in enumerate(parts) if part.casefold() == "input"]
+        if input_positions:
+            parts = parts[input_positions[-1] + 1:]
+        candidate = os.path.realpath(os.path.join(root_real, *parts))
+
     try:
         inside = os.path.commonpath((root_real, candidate)) == root_real
     except ValueError:

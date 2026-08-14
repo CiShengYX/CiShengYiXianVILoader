@@ -522,7 +522,7 @@ class VideoLoaderNode:
             "required": {
                 "批量模式": ("BOOLEAN", {"default": False}),
                 "视频": (files, {"default": files[0]}),
-                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内相对文件夹，如 videos/批量"}),
+                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内文件夹；支持相对路径或 input 绝对路径"}),
                 "视频编号": ("INT", {"default": 0, "min": 0, "max": 99999, "step": 1, "display": "number"}),
                 "索引模式": (["固定", "递增", "递减", "随机"], {"default": "递增"}),
                 "帧数读取上限": ("INT", {"default": 0, "min": 0, "max": 9999999, "step": 1, "display": "number", "tooltip": "0=读取全部；表示最终输出给后续节点的最大 IMAGE 帧数"}),
@@ -655,7 +655,7 @@ class ImageLoaderNode:
             "required": {
                 "批量模式": ("BOOLEAN", {"default": False}),
                 "图片": (files, {"default": files[0]}),
-                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内相对文件夹，如 images/批量"}),
+                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内文件夹；支持相对路径或 input 绝对路径"}),
                 "图片编号": ("INT", {"default": 0, "min": 0, "max": 99999, "step": 1, "display": "number"}),
                 "索引模式": (["固定", "递增", "递减", "随机"], {"default": "递增"}),
             },
@@ -714,7 +714,7 @@ class AudioLoaderNode:
             "required": {
                 "批量模式": ("BOOLEAN", {"default": False}),
                 "音频": (files, {"default": files[0]}),
-                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内相对文件夹，如 audio/批量"}),
+                "文件夹路径": ("STRING", {"default": "", "multiline": False, "placeholder": "input 内文件夹；支持相对路径或 input 绝对路径"}),
                 "音频编号": ("INT", {"default": 0, "min": 0, "max": 99999, "step": 1, "display": "number"}),
                 "索引模式": (["固定", "递增", "递减", "随机"], {"default": "递增"}),
                 "起始位置(秒)": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 36000.0, "step": 0.1, "display": "number"}),

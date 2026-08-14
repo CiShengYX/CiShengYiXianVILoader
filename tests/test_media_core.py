@@ -53,6 +53,38 @@ class SortingAndPathTests(unittest.TestCase):
             with self.assertRaises(media.MediaLoaderError):
                 media.resolve_directory_under_root(root, "../escape")
 
+    def test_current_input_absolute_directory_is_accepted(self):
+        with tempfile.TemporaryDirectory() as root:
+            batch = os.path.join(root, "batch")
+            os.makedirs(batch)
+            self.assertEqual(
+                media.resolve_directory_under_root(root, batch),
+                os.path.realpath(batch),
+            )
+
+    def test_foreign_linux_input_path_is_remapped(self):
+        with tempfile.TemporaryDirectory() as root:
+            batch = os.path.join(root, "images", "batch")
+            os.makedirs(batch)
+            self.assertEqual(
+                media.resolve_directory_under_root(root, "/root/ComfyUI/input/images/batch"),
+                os.path.realpath(batch),
+            )
+
+    def test_foreign_windows_input_path_is_remapped(self):
+        with tempfile.TemporaryDirectory() as root:
+            batch = os.path.join(root, "images", "batch")
+            os.makedirs(batch)
+            self.assertEqual(
+                media.resolve_directory_under_root(root, r"D:\\ComfyUI\\input\\images\\batch"),
+                os.path.realpath(batch),
+            )
+
+    def test_absolute_directory_outside_input_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            with self.assertRaises(media.MediaLoaderError):
+                media.resolve_directory_under_root(root, outside)
+
 
 class TimelineAndMemoryTests(unittest.TestCase):
     INFO = {"width": 1920, "height": 1080, "fps": 30.0, "total_frames": 300, "duration": 10.0}
